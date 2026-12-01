@@ -1421,25 +1421,42 @@ def validate_decision(dec, shown, domains, types):
     return _validate_carrier(dec, shown)
 
 
+# These patterns identify evidence of the current article's carrier, independent of domain/score.
+_PAPER_INTRO = re.compile(r"(?:文章介绍|本文(?:解读|介绍)(?:一篇|这篇|该项|这项)|论文解读|研究速览)")
+_PAPER_RESEARCH = re.compile(r"研究(?:表明|发现|团队)|(?:团队|作者).{0,6}(?:研究|发现)|\bDOI\b", re.I)
+_REPRINT_PROOF = re.compile(r"全文转载|转载全文|原文转载|经授权转载|本文转载自|论文原文如下|原文全文如下")
+_REPRINT_PROHIBITION = re.compile(r"(?:不得|严禁|禁止|并非|并未|未经授权不得)\s*(?:进行|擅自)?\s*$")
+_PAPER_STRUCTURE = re.compile(r"(?:^|\n)\s*(?:摘\s*要|Abstract)\s*[:：]", re.I)
+
+
+def _positive_reprint(text, start=0, end=None):
+    return any(not _REPRINT_PROHIBITION.search(text[max(0, m.start() - 12):m.start()])
+               for m in _REPRINT_PROOF.finditer(text, start, len(text) if end is None else end))
+
+
 def _validate_carrier(dec, shown):
     tid, title = dec["type_id"], shown["title"]
     fact = dec.get("carrier_fact")
-    if shown["src"] == "literature" or (tid not in ("T01", "T19", "T23") and fact is None):
+    if shown["src"] == "literature":
         return ""
     # Use the same classifier with its original early exits and reprint exemptions.
     native = classify_type_semantic(shown)
     expected, marker, rule = None, None, ""
-    if "C-T16" in native["rule"]:
+    lead = shown["body"][:1200]
+    intro = _PAPER_INTRO.search(lead[:350])
+    if intro and _PAPER_RESEARCH.search(title + "\n" + lead) and not _positive_reprint(title + "\n" + lead):
+        expected, marker, rule = "论文报道", _PAPER_INTRO, "论文介绍导语"
+    elif "C-T16" in native["rule"]:
         expected, marker, rule = "论文报道", MEDIA_ANALYSIS_FRAME_R, "C-T16"
     elif native["tid"] == "T01" and PAPER_BODY_CARRIER_R.search(title + "\n" + shown["body"][:1200]):
         expected, marker, rule = "论文本体", PAPER_BODY_CARRIER_R, "C-T16"
-    elif tid in ("T19", "T23") and native["tid"] in ("T19", "T23") and _policy_interpretation(title):
+    elif native["tid"] in ("T19", "T23") and _policy_interpretation(title):
         expected, marker, rule = "政策解读", POLICY_INTERPRET_R, "B1"
     elif (native["tid"] == "T19" and _policy_release_anchor(title)
           and POLICY_RELEASE_ACT_R.search(title) and not POLICY_INTERPRET_R.search(title)):
         expected, marker, rule = "政策发布", POLICY_RELEASE_ACT_R, "B1"
 
-    if fact is None and tid == "T23" and expected is None:
+    if fact is None and tid not in ("T01", "T19") and expected is None:
         return ""  # General analysis may concern neither a paper nor a policy.
     error = evidence_error(fact, shown)
     if error:
@@ -1447,14 +1464,31 @@ def _validate_carrier(dec, shown):
     kind = fact.get("kind")
     if kind not in ("论文本体", "论文报道", "政策发布", "政策解读", "其他分析"):
         return "carrier_fact.kind 须说明文章载体"
-    if expected and (kind != expected or not marker.search(fact["quote"])):
+    marker_ok = marker and marker.search(fact["quote"])
+    if expected == "论文本体":
+        marker_ok = _positive_reprint(fact["quote"]) or marker_ok
+    if expected and (kind != expected or not marker_ok):
         return rule + "：引文须支持「" + expected + "」并保留其载体标记"
-    if expected in ("政策解读", "政策发布", "论文报道") and fact["field"] != "title":
+    if expected in ("政策解读", "政策发布", "论文报道") and rule != "论文介绍导语" and fact["field"] != "title":
         return rule + "：请引用触发载体判定的题名"
     if tid == "T01" and re.fullmatch(
             r"\s*(?:DOI\s*[:：]?\s*)?(?:https?://(?:dx\.)?doi\.org/)?10\.\d{4,9}/\S+\s*",
             fact["quote"], re.I):
         return "C-T16：单独的 DOI 不能作为论文本体的载体证据"
+    if expected in ("论文报道", "论文本体", "政策解读", "政策发布") and tid not in ("T01", "T19", "T23"):
+        return rule + "：所选新闻类型与原文载体线索冲突，请复核主事件"
+    if tid == "T01":
+        quote = fact["quote"]
+        source = shown[fact["field"]]
+        reprint = _positive_reprint(quote) and all(
+            _positive_reprint(source, *m.span())
+            for m in re.finditer(re.escape(quote), source))
+        paper_format = PAPER_BODY_CARRIER_R.search(quote) or _PAPER_STRUCTURE.search(quote)
+        # Preserve the existing journal-anchored academic title route when no reporting cue conflicts.
+        journal_title = (native["tid"] == "T01" and fact["field"] == "title" and quote == title
+                         and re.search(r"JACS|AFM|Nature|Science|Joule|Angew|Advanced Materials", title, re.I))
+        if not (reprint or paper_format or journal_title):
+            return "C-T16：请引用识别当前文章为论文原文、结构化摘要或转载的正面证据"
     if tid == "T01" and kind != "论文本体":
         return "T01 须由论文本体或全文转载证据支撑"
     if tid == "T19" and kind != "政策发布":

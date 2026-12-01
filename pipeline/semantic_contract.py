@@ -4,7 +4,7 @@ import json
 import re
 
 ENGINE_VERSION = "1.17"
-CONTRACT_VERSION = "evidence-v2"
+CONTRACT_VERSION = "evidence-v3"
 EVENT_STATES = ("计划中", "进行中", "已发生", "原文未说明", "不适用")
 INITIAL_BODY = 1100
 RETRY_BODY = 12000
@@ -85,10 +85,63 @@ def evidence_error(evidence, shown):
     return ""
 
 
+# Evidence gates for source text. These patterns never select a news type or set a score.
+_STAGE_ACTION = re.compile(r"商业化运营|商业运营|正式运营|投入运营|投运|投产|并网|建成|交付|量产|开工")
+_POLICY_MODAL = re.compile(r"(?:应当|应随|应与|应同步|须同步|必须|要求同步|要求.{0,6}同步)[^，,。；;！？!?\n]{0,48}$")
+_CONDITIONAL_AFTER = re.compile(r"^(?:以?后|之后)[^。；;！？!?\n]{0,36}?(?:可|将|有望|预计|能够)")
+_PAST_ANCHOR = re.compile(r"(?:已(?:经|于)?|去年|上月|昨日|日前|此前已|\d{4}年\d{1,2}月(?:\d{1,2}日)?)(?:正式|顺利)?$")
+
+
+def _stage_context_error(source, start, end, quote_start, quote_end, state, future_landed):
+    action = source[start:end]
+    left = max(0, start - 60)
+    before = source[left:start]
+    for marker in future_landed.finditer(source, left, min(len(source), end + 8)):
+        verb_start, verb_end = marker.span("action")
+        if start < verb_end and end > verb_start and not (
+                quote_start <= marker.start() and quote_end >= marker.end() and state == "计划中"):
+            return f"S-A05：动作「{action}」须保留原文「{marker.group()}」并标为计划中"
+    if state not in ("已发生", "进行中"):
+        return ""
+    if (re.search(r"为(?:后续|今后)[^。；;！？!?\n]{0,40}$", before)
+            and re.match(r"[^，。；;！？!?\n]{0,16}(?:奠定|打下).{0,4}基础", source[end:end + 30])):
+        return f"原文仅为后续「{action}」作准备，请另引实际进度"
+    if _POLICY_MODAL.search(before):
+        return f"原文要求「{action}」，请另引该动作实际发生的证据"
+    if (_CONDITIONAL_AFTER.search(source[end:end + 45]) and not _PAST_ANCHOR.search(before)):
+        return f"「{action}后」描述条件，单凭该句无法确认动作已经发生"
+    if re.search(r"(?:拟|计划|即将|预计|尚未|暂未|还未|并未|未能)$", before):
+        return f"动作「{action}」有计划或否定限定，请复核其状态"
+    return ""
+
+
+def _check_action_quote(shown, ev, action, state, future_landed):
+    quote = ev["quote"]
+    if quote.count(action) != 1:
+        return "请逐字引用动作并用上下文定位到唯一一次"
+    source = shown[ev["field"]]
+    for occurrence in re.finditer(re.escape(quote), source):
+        start = occurrence.start() + quote.index(action)
+        issue = _stage_context_error(source, start, start + len(action),
+                                     *occurrence.span(), state, future_landed)
+        if issue:
+            return issue
+    return ""
+
+
 def validate_stages(dec, shown, future_landed):
     facts = dec.get("stage_facts", [])
     if not isinstance(facts, list):
         return "stage_facts 须为动作事实列表"
+    # Even outside T08/T10, an asserted milestone must be supported by its own source clause.
+    # A release/report ABOUT a plan may already have occurred independently of the milestone.
+    main = dec["event"]
+    reporting = re.search(r"(?:发布|公布|介绍|报道|解读|宣布|签署|更新|研究|预测).{0,14}(?:计划|通知|目标|安排|时间表|要求|研究|订单)$", main)
+    if not reporting:
+        for verb in dict.fromkeys(_STAGE_ACTION.findall(main)):
+            issue = _check_action_quote(shown, dec["event_evidence"], verb, dec["event_state"], future_landed)
+            if issue:
+                return issue
     if not facts and dec["type_id"] not in ("T08", "T10"):
         return ""
     selected = False
@@ -102,31 +155,15 @@ def validate_stages(dec, shown, future_landed):
             return "动作须逐字摘自该条事实的引文"
         if state not in EVENT_STATES:
             return "请标明每个项目动作自己的状态"
-        if quote.count(action) != 1:
-            return "事实引文中动作出现多次，请缩小引文以区分不同阶段"
-        source = shown[fact["field"]]
-        # Resolve the verb at its source position, including qualifiers omitted from the quote.
-        # Bind the existing S-A05 pattern to its terminal verb, not another verb in the sentence.
-        for occurrence in re.finditer(re.escape(quote), source):
-            end = occurrence.start() + quote.index(action) + len(action)
-            start = end - len(action)
-            # Include just enough surrounding source to catch both a clipped qualifier
-            # and a clipped verb. S-A05's longest prefix spans fewer than 40 characters.
-            left = max(0, start - 40)
-            for marker in future_landed.finditer(source, left, min(len(source), end + 8)):
-                verb_start, verb_end = marker.span("action")
-                if start >= verb_end or end <= verb_start:
-                    continue
-                if not (occurrence.start() <= marker.start() and occurrence.end() >= marker.end()
-                        and state == "计划中"):
-                    return "S-A05：动作「" + action + "」须保留原文「" + marker.group() + "」并标为计划中"
-            # Direct qualifiers for construction/start and explicitly negated actions.
-            # These checks concern the quoted fact only; they never set a score or band.
-            before = source[max(0, start - 8):start]
-            if re.search(r"(?:拟|计划|即将|预计)$", before) and state == "已发生":
-                return "动作「" + action + "」前有计划限定，不能据此认定已发生"
-            if re.search(r"(?:尚未|暂未|还未|并未|未能)$", before) and state == "已发生":
-                return "动作「" + action + "」前有否定限定，不能据此认定已发生"
+        issue = _check_action_quote(shown, fact, action, state, future_landed)
+        if issue:
+            return issue
+        # A longer extracted phrase must not hide a qualified verb inside the fact.
+        for verb in dict.fromkeys(_STAGE_ACTION.findall(action)):
+            if verb != action:
+                issue = _check_action_quote(shown, fact, verb, state, future_landed)
+                if issue:
+                    return issue
         if (action == dec["event"] and state == dec["event_state"]
                 and all(fact[k] == dec["event_evidence"][k] for k in ("field", "quote"))):
             selected = True

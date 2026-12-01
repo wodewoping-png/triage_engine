@@ -199,3 +199,52 @@ def test_fact_conflict_retries_falls_back_and_is_checked_on_replay():
         assert not run(records, out, llm_decisions=dict(result, version="evidence-v1"))["items"][0]["llmJudged"]
         dec["stage_facts"][0]["state"] = dec["event_state"] = "已发生"
         assert not run(records, out, llm_decisions=result)["items"][0]["llmJudged"]
+
+
+def test_stage_assertions_across_types_and_carrier_identity():
+    _, domains, types = _runner.build_contract()
+
+    def check(title, body, tid, action, quote, state, carrier=None):
+        shown = {"i": 0, "src": "wechat", "title": title, "body": body}
+        ev = {"field": "body", "quote": quote}
+        dec = dict(decision(shown), type_id=tid, event=action, event_state=state,
+                   terms=[], event_evidence=ev)
+        dec.pop("stage_facts")
+        if tid in ("T08", "T10"):
+            dec["stage_facts"] = [dict(ev, action=action, state=state)]
+        if carrier:
+            dec["carrier_fact"] = dict(ev, kind=carrier)
+        return _runner.validate_decision(dec, shown, domains, types)
+
+    def verify(title, body, tid, action, quote, state, ok, carrier=None):
+        error = check(title, body, tid, action, quote, state, carrier)
+        assert (not error) == ok, (title, action, quote, error)
+
+    title = "特别版车型已推出，预计明年交付"
+    body = "推出新车型，预计明年交付。"
+    for tid in ("T08", "T09", "T12", "T18"):
+        verify(title, body, tid, "交付", "交付", "已发生", False)
+    verify(title, body, "T09", "推出", "推出新车型", "已发生", True)
+    verify(title, body, "T09", "交付", "预计明年交付", "计划中", True)
+    title = "海上项目陆地建设完工"
+    body = "陆地建设全面完工。投产后每年可封存二氧化碳。"
+    verify(title, body, "T10", "投产", "投产", "已发生", False)
+    verify(title, body, "T08", "完工", "陆地建设全面完工", "已发生", True)
+    verify("去年已投产", "去年投产后每年可稳定供电。", "T10", "投产", "去年投产后每年可稳定供电", "已发生", True)
+    title = "储能装置应随项目同步投运"
+    body = "发改委发布通知。设施应随项目同步规划、同步建设、同步投运。"
+    verify(title, body, "T08", "投运", "同步投运", "已发生", False)
+    verify(title, body, "T19", "发布", "发改委发布通知", "已发生", True, "政策发布")
+    title = "某大学等人Science：钙钛矿稳定性研究"
+    body = "文章介绍了钙钛矿研究。研究团队发现新的稳定机制。"
+    verify(title, body, "T01", "研究", "文章介绍了钙钛矿研究", "已发生", False, "论文本体")
+    verify(title, body, "T23", "介绍", "文章介绍了钙钛矿研究", "已发生", True, "论文报道")
+    verify("《储能科学与技术》文章：钙钛矿稳定机制", "经授权全文转载，以下为实验方法。",
+           "T01", "转载", "经授权全文转载", "已发生", True, "论文本体")
+
+    verify("储能电站已建成并网", "项目建成并网，为后续整站动态调试、并网试验和投产运行奠定坚实基础。",
+           "T10", "投产", "投产运行", "已发生", False)
+    verify("储能电站已建成并网", "项目建成并网，为后续整站动态调试、并网试验和投产运行奠定坚实基础。",
+           "T08", "并网", "项目建成并网", "已发生", True)
+    verify("钙钛矿研究进展", "介绍研究成果，未经许可不得全文转载。",
+           "T01", "介绍", "全文转载", "已发生", False, "论文本体")
