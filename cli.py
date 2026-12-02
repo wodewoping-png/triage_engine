@@ -19,18 +19,29 @@ import sys
 def _collect_rows(args):
     from . import io_rows
     rows = []
+    summary = {src: {"files": [], "rows": 0} for src in ("literature", "news-spider", "wechat")}
     if args.rows:
-        rows += io_rows.read_rows_json(args.rows)
-    if args.news:
-        rows += io_rows.read_news_csv(args.news)
-    if args.wechat:
-        rows += io_rows.read_wechat_csv(args.wechat)
-    if args.literature:
-        rows += io_rows.read_literature_csv(args.literature)
+        items = io_rows.read_rows_json(args.rows)
+        rows.extend(items)
+        for src in {r["src"] for r in items}:
+            summary[src]["files"].append(args.rows)
+    for src, path, reader in (("news-spider", args.news, io_rows.read_news_csv),
+                              ("wechat", args.wechat, io_rows.read_wechat_csv),
+                              ("literature", args.literature, io_rows.read_literature_csv)):
+        if path:
+            summary[src]["files"].append(path)
+            rows.extend(reader(path))
     if args.batch_dir:
-        got, _files = io_rows.read_batch_dir(args.batch_dir)
-        rows += got
-    return rows
+        got, files = io_rows.read_batch_dir(args.batch_dir)
+        rows.extend(got)
+        for path in files:
+            summary[os.path.basename(os.path.dirname(path))]["files"].append(path)
+    for row in rows:
+        summary[row["src"]]["rows"] += 1
+    for report in summary.values():
+        report["status"] = ("有数据" if report["rows"] else
+                            "文件为空" if report["files"] else "缺文件" if args.batch_dir else "未提供")
+    return rows, summary
 
 
 def main(argv=None):
@@ -47,6 +58,8 @@ def main(argv=None):
     p_run.add_argument("--batch-dir", help="批次目录（news-spider/ wechat/ literature/ 扁平布局）")
     p_run.add_argument("--out", required=True, help="输出目录")
     p_run.add_argument("--llm-decisions", help="LLM 决策 JSON 路径（缺省=纯规则层）")
+
+    p_run.add_argument("--allow-legacy-decisions", action="store_true", help="复现历史未核验判定")
 
     p_llm = sub.add_parser("llm", help="LLM 语义判定层（需 .env / 环境变量）")
     p_llm.add_argument("--rows", help="行记录 JSON（list[dict]）")
@@ -66,7 +79,8 @@ def main(argv=None):
         print(f"triage_engine v{ENGINE_VERSION}  method={METHOD_TAG}")
         return 0
 
-    rows = _collect_rows(args)
+    rows, input_sources = _collect_rows(args)
+    print("输入来源 " + json.dumps(input_sources, ensure_ascii=False))
     if not rows:
         print("[fatal] 未提供输入（--rows / --news / --wechat / --literature / --batch-dir）", file=sys.stderr)
         return 2
@@ -74,7 +88,8 @@ def main(argv=None):
 
     if args.cmd == "run":
         from . import run
-        result = run(rows, args.out, llm_decisions=args.llm_decisions)
+        result = run(rows, args.out, llm_decisions=args.llm_decisions,
+                     allow_legacy_decisions=args.allow_legacy_decisions, input_sources=input_sources)
         print(json.dumps(result["stats"], ensure_ascii=False))
         print(f"输出 → {os.path.abspath(args.out)}")
         return 0

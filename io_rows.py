@@ -53,7 +53,7 @@ def read_wechat_csv(path):
         raw_full = r.get("clean_text") or ""
         raw_preview = r.get("content_preview") or ""
         raw_digest = r.get("digest") or ""
-        raw_body = raw_full or raw_preview or raw_digest
+        raw_body = raw_full.strip() or raw_preview.strip() or raw_digest.strip()
         quality = ("full" if raw_full.strip() else
                    "preview" if raw_preview.strip() else
                    "digest" if raw_digest.strip() else "empty")

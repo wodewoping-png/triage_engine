@@ -21,6 +21,11 @@ RULES = os.path.normpath(os.path.join(HERE, "..", "classification-scoring-rules-
 sys.path.insert(0, HERE)
 sys.path.insert(0, RULES)
 
+from semantic_contract import (
+    CONTRACT_VERSION, ENGINE_VERSION, domain_menu, evidence_error, passage, record_id,
+    validate as validate_fields, validate_stages,
+)
+from urllib.parse import urlsplit, urlunsplit
 import build_github_triage as base
 from cls_data import TYPES, DOMAIN_CLS, PRE_CLASSIFICATION_GATES, TYPE_DECISION_RULES
 from expand_domains_data import EXPAND_DOMAINS, DOMAIN_DECISION_RULES, DOMAIN_PRIORITY_RULES
@@ -565,6 +570,14 @@ def _cooccur(pattern_a, pattern_b, text, span=72):
     return ""
 
 
+PAPER_BODY_CARRIER_R = re.compile(r"《[^》]{2,20}》(?:文章|论文|全文)|学术速递|论文速递|研究进展速递|"
+                                          r"文献速递|网络首发|引用本文", re.I)
+MEDIA_ANALYSIS_FRAME_R = re.compile(r"解读|评述|评析|剖析|深度分析|盘点|梳理|知识分享|一文读懂|科普|评论|观点|详解|拆解|综述[：:｜]|"
+                                            r"Top\s*\d+|周榜|月榜|据(?:报道|了解)|"
+                                            r"科学家(?:发现|揭示)|研究者(?:发现|揭示)|[Ss]cientists?\s+(?:discover|find|reveal|turn)|"
+                                            r"[Ss]tudy\s+(?:shows|finds|reveals|suggests)", re.I)
+
+
 def classify_type_semantic(item):
     title, body = item["title"], item["body"]
     lead, text = body[:1200], title + "\n" + body[:2500]
@@ -624,8 +637,7 @@ def classify_type_semantic(item):
     #     改判 T23 深度分析（题名锚定，与 M1 同口径），DOI 记入证据链。
     doi_signal = bool(item.get("doi") or _rx(r"\b10\.\d{4,9}/\S+|arXiv[:\s]*\d+|\bDOI\b|doi\.org",
                                              (item.get("url") or "") + " " + text))
-    paper_body_carrier = bool(_rx(r"《[^》]{2,20}》(?:文章|论文|全文)|学术速递|论文速递|研究进展速递|"
-                                          r"文献速递|网络首发|引用本文", title + "\n" + lead))
+    paper_body_carrier = bool(PAPER_BODY_CARRIER_R.search(title + "\n" + lead))
     # 2026-09-20 v1.04（M11）：『发表于/刊登于』从论文结构证据中移除——报纸评论（经济日报
     # 专栏『构筑生产性服务业品牌矩阵』）同样有『发表于』，不足以判定论文载体。
     paper_structure = bool(_rx(r"论文标题|论文链接|文献详情|网络首发|摘要|DOI|arXiv|"
@@ -636,11 +648,7 @@ def classify_type_semantic(item):
     industrial_title = bool(base.INDUS_TITLE_R.search(title))
     # v1.10：题名级媒体分析/报道框架词——DOI 迹象×此框架 ⇒ 引用论文的报道/分析稿，非文献本体。
     # （综述：/study shows/Scientists discover 属转述框架；全文转载/速递载体在上方 paper_body_carrier 先行豁免）
-    media_analysis_frame = bool(_rx(r"解读|评述|评析|剖析|深度分析|盘点|梳理|知识分享|一文读懂|科普|评论|观点|详解|拆解|综述[：:｜]|"
-                                            r"Top\s*\d+|周榜|月榜|据(?:报道|了解)|"
-                                            r"科学家(?:发现|揭示)|研究者(?:发现|揭示)|[Ss]cientists?\s+(?:discover|find|reveal|turn)|"
-                                            r"[Ss]tudy\s+(?:shows|finds|reveals|suggests)",
-                                            title))
+    media_analysis_frame = bool(MEDIA_ANALYSIS_FRAME_R.search(title))
     if doi_signal and media_analysis_frame and paper_claim and not paper_body_carrier:
         return type_result("T23", "C-G05/C-T16-DOI载体前提",
                            "题名呈媒体分析/报道框架×DOI 引用线索——引用论文的报道/分析稿，非文献本体（有 DOI ≠ 论文）；"
@@ -1375,19 +1383,162 @@ LLM_DECISIONS_PATH = os.path.join(HERE, "llm_semantic_decisions.json")
 
 
 def _load_llm_decisions():
-    if not os.path.exists(LLM_DECISIONS_PATH):
+    if LLM_DECISIONS_PATH is None or not os.path.exists(LLM_DECISIONS_PATH):
         return {}
-    try:
-        with open(LLM_DECISIONS_PATH, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError) as e:
-        print(f"[warn] llm_semantic_decisions.json 解析失败，忽略：{e}")
-        return {}
-    if isinstance(data, dict) and isinstance(data.get("decisions"), (list, dict)):
+    with open(LLM_DECISIONS_PATH, encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict) and "decisions" in data:
+        if data.get("version") == CONTRACT_VERSION and data.get("engine_version") == ENGINE_VERSION:
+            for field in ("decisions", "fallback", "skipped"):
+                if not isinstance(data.get(field, {}), dict):
+                    raise ValueError(f"模型决策文件 {field} 须为对象")
+            return data
+        if str(data.get("version", "")).startswith("evidence-"):
+            return {"obsolete": True, "decisions": data["decisions"]}
         data = data["decisions"]
     if isinstance(data, list):
-        data = {d.get("url"): d for d in data if isinstance(d, dict) and d.get("url")}
-    return {k: v for k, v in data.items() if isinstance(v, dict)}
+        data = {d["url"]: d for d in data if isinstance(d, dict) and d.get("url")}
+    if not isinstance(data, dict):
+        raise ValueError("历史模型决策须为对象或列表")
+    return {"legacy": True, "decisions": data}
+
+
+def _domain_evidence_error(dec):
+    selected = DOM_BY_NO.get(dec["domain_no"])
+    if not selected:
+        return ""
+    quote = dec["domain_evidence"]["quote"]
+    pairs = selected["core_r"] + selected["ext_r"] + selected.get("lit_r", [])
+    if (_hits(pairs, quote) or any(t.casefold() in quote.casefold()
+                                   for t in DOMAIN_EXTRA_ALIASES.get(selected["id"], []))):
+        return ""
+    for domain in DOM_BY_NO.values():
+        if domain["no"] != selected["no"] and domain["name"] in quote and domain["name"] in _hits(domain["core_r"], quote):
+            return f"领域引文明确提到「{domain['name']}」，请引用支持所选「{selected['name']}」的原句"
+    return ""
+
+
+def validate_decision(dec, shown, domains, types):
+    """Validate the intermediate facts before accepting, resuming or merging a decision."""
+    error = validate_fields(dec, shown, domains, types)
+    if error:
+        return error
+    error = _domain_evidence_error(dec) or validate_stages(dec, shown, FUTURE_LANDED_R)
+    if error:
+        return error
+    return _validate_carrier(dec, shown)
+
+
+# These patterns identify evidence of the current article's carrier, independent of domain/score.
+_PAPER_INTRO = re.compile(r"(?:文章介绍|本文(?:解读|介绍)(?:一篇|这篇|该项|这项)|论文解读|研究速览)")
+_PAPER_RESEARCH = re.compile(r"研究(?:表明|发现|团队)|(?:团队|作者).{0,6}(?:研究|发现)|\bDOI\b", re.I)
+_REPRINT_PROOF = re.compile(r"全文转载|转载全文|原文转载|经授权转载|本文转载自|论文原文如下|原文全文如下")
+_REPRINT_PROHIBITION = re.compile(r"(?:不得|严禁|禁止|并非|并未|未经授权不得)\s*(?:进行|擅自)?\s*$")
+_PAPER_STRUCTURE = re.compile(r"(?:^|\n)\s*(?:摘\s*要|Abstract)\s*[:：]", re.I)
+
+
+def _positive_reprint(text, start=0, end=None):
+    return any(not _REPRINT_PROHIBITION.search(text[max(0, m.start() - 12):m.start()])
+               for m in _REPRINT_PROOF.finditer(text, start, len(text) if end is None else end))
+
+
+def _validate_carrier(dec, shown):
+    tid, title = dec["type_id"], shown["title"]
+    fact = dec.get("carrier_fact")
+    if shown["src"] == "literature":
+        return ""
+    # Use the same classifier with its original early exits and reprint exemptions.
+    native = classify_type_semantic(shown)
+    expected, marker, rule = None, None, ""
+    lead = shown["body"][:1200]
+    intro = _PAPER_INTRO.search(lead[:350])
+    if intro and _PAPER_RESEARCH.search(title + "\n" + lead) and not _positive_reprint(title + "\n" + lead):
+        expected, marker, rule = "论文报道", _PAPER_INTRO, "论文介绍导语"
+    elif "C-T16" in native["rule"]:
+        expected, marker, rule = "论文报道", MEDIA_ANALYSIS_FRAME_R, "C-T16"
+    elif native["tid"] == "T01" and PAPER_BODY_CARRIER_R.search(title + "\n" + shown["body"][:1200]):
+        expected, marker, rule = "论文本体", PAPER_BODY_CARRIER_R, "C-T16"
+    elif native["tid"] in ("T19", "T23") and _policy_interpretation(title):
+        expected, marker, rule = "政策解读", POLICY_INTERPRET_R, "B1"
+    elif (native["tid"] == "T19" and _policy_release_anchor(title)
+          and POLICY_RELEASE_ACT_R.search(title) and not POLICY_INTERPRET_R.search(title)):
+        expected, marker, rule = "政策发布", POLICY_RELEASE_ACT_R, "B1"
+
+    if fact is None and tid not in ("T01", "T19") and expected is None:
+        return ""  # General analysis may concern neither a paper nor a policy.
+    error = evidence_error(fact, shown)
+    if error:
+        return "carrier_fact " + error
+    kind = fact.get("kind")
+    if kind not in ("论文本体", "论文报道", "政策发布", "政策解读", "其他分析"):
+        return "carrier_fact.kind 须说明文章载体"
+    marker_ok = marker and marker.search(fact["quote"])
+    if expected == "论文本体":
+        marker_ok = _positive_reprint(fact["quote"]) or marker_ok
+    if expected and (kind != expected or not marker_ok):
+        return rule + "：引文须支持「" + expected + "」并保留其载体标记"
+    if expected in ("政策解读", "政策发布", "论文报道") and rule != "论文介绍导语" and fact["field"] != "title":
+        return rule + "：请引用触发载体判定的题名"
+    if tid == "T01" and re.fullmatch(
+            r"\s*(?:DOI\s*[:：]?\s*)?(?:https?://(?:dx\.)?doi\.org/)?10\.\d{4,9}/\S+\s*",
+            fact["quote"], re.I):
+        return "C-T16：单独的 DOI 不能作为论文本体的载体证据"
+    if expected in ("论文报道", "论文本体", "政策解读", "政策发布") and tid not in ("T01", "T19", "T23"):
+        return rule + "：所选新闻类型与原文载体线索冲突，请复核主事件"
+    if tid == "T01":
+        quote = fact["quote"]
+        source = shown[fact["field"]]
+        reprint = _positive_reprint(quote) and all(
+            _positive_reprint(source, *m.span())
+            for m in re.finditer(re.escape(quote), source))
+        paper_format = PAPER_BODY_CARRIER_R.search(quote) or _PAPER_STRUCTURE.search(quote)
+        # Preserve the existing journal-anchored academic title route when no reporting cue conflicts.
+        journal_title = (native["tid"] == "T01" and fact["field"] == "title" and quote == title
+                         and re.search(r"JACS|AFM|Nature|Science|Joule|Angew|Advanced Materials", title, re.I))
+        if not (reprint or paper_format or journal_title):
+            return "C-T16：请引用识别当前文章为论文原文、结构化摘要或转载的正面证据"
+    if tid == "T01" and kind != "论文本体":
+        return "T01 须由论文本体或全文转载证据支撑"
+    if tid == "T19" and kind != "政策发布":
+        return "T19 须由政策文件或发布动作证据支撑"
+    if tid == "T23" and kind in ("论文本体", "政策发布"):
+        return "T23 与载体事实冲突，请核查文章主事件"
+    return ""
+
+
+def _decision_for_item(bundle, item, domains, allow_legacy):
+    if not bundle:
+        return None, "规则判定", "", ""
+    identity = record_id(item)
+    key = item.get("url") or item.get("doi") or ""
+
+    def lookup(field):
+        entries = bundle.get(field, {})
+        if not isinstance(entries, dict):
+            return {}
+        entry = entries.get(identity) or entries.get(key)
+        return entry if isinstance(entry, dict) else {}
+
+    dec = lookup("decisions")
+    if dec and bundle.get("obsolete"):
+        return None, "版本不匹配，沿用规则", "须按当前版本重新核验", ""
+    if dec and bundle.get("legacy"):
+        if allow_legacy and "contract" not in dec:
+            return dec, "历史未核验，已采纳", "显式历史复现", ""
+        return None, "历史未核验，沿用规则", "缺少当前格式及证据校验", ""
+    if dec:
+        if dec.get("contract") != CONTRACT_VERSION or dec.get("record_id") != identity:
+            return None, "复核回退", "判定版本或原文指纹不匹配", ""
+        error = validate_decision(dec, passage(item, dec.get("expanded") is True), domains, TYPE_BY_ID)
+        if error:
+            field = "domain_path" if error.startswith("领域") else "event"
+            return None, "复核回退", error, str(dec.get(field) or "")
+        return dec, "模型已核验", "", ""
+    for field, status in (("fallback", "复核回退"), ("skipped", "置信度不足，沿用规则")):
+        entry = lookup(field)
+        if entry.get("record_id") == identity:
+            return None, status, str(entry.get("reason") or ""), str(entry.get("review_fact") or "")
+    return None, "规则判定", "", ""
 
 
 _LLM_CONF_MAP = {"high": "明确", "medium": "可判", "low": "低信"}
@@ -1672,7 +1823,7 @@ PAPER_BREAKTHROUGH_TITLE_R = re.compile(
 # 与在建态区分：开工/建设中/加快建设（FUTURE_PROJECT_R）仍可走 S-P05b 首座示范中地板。
 FUTURE_LANDED_R = re.compile(
     r"(?:预计|拟|将|计划|有望|或将|将于|或于)[^，。；！？\n]{0,14}"
-    r"(?:商业运营|商业化运营|正式运营|投入运营|投运|投产|并网|建成|交付|量产)", re.I)
+    r"(?P<action>商业运营|商业化运营|正式运营|投入运营|投运|投产|并网|建成|交付|量产)", re.I)
 FUTURE_DEPLOY_R = re.compile(
     r"将在|将部署|拟部署|计划部署|将建设|将建|将投运|将投产|将并网|将布局|将落地", re.I)
 # W3 常规发电项目汇总稿：多个/一批×新能源项目×并网/投产 族——晶硅光伏/常规风电/水电等
@@ -1698,6 +1849,11 @@ def _policy_release_anchor(title):
     """B1 裁决（v1.08）：题名有政策本体锚点（《文件名》×发布/印发/出台族 或 国家级主体词）。"""
     return bool(POLICY_DOC_TITLE_R.search(title) and POLICY_RELEASE_ACT_R.search(title)) \
         or bool(NATIONAL_BODY_R.search(title))
+
+
+def _policy_interpretation(title):
+    return (NATIONAL_POLICY_R.search(title) and POLICY_INTERPRET_R.search(title)
+            and not _policy_release_anchor(title))
 
 
 def _is_focus_domain(dom):
@@ -2100,7 +2256,7 @@ def _merge_rank(x):
         d = 99999999
     return (_QUALITY_RANK.get(x.get("contentQuality"), 0),
             _EVID_RANK.get(x.get("evidenceLevel"), 0),
-            len(x.get("bodyPrep") or ""),
+            x.get("_bodyLength", 0),
             -d)
 
 
@@ -2189,10 +2345,12 @@ def _dedup_events(items):
             keep[i] = False
             refs.append({"title": items[i]["title"], "src": items[i]["src"], "meta": items[i]["meta"],
                          "url": items[i]["url"] or items[i]["doi"], "date": items[i]["date"],
-                         "band": items[i]["scoreBand"], "value": items[i]["valueDisplay"]})
+                         "band": items[i]["scoreBand"], "value": items[i]["valueDisplay"],
+                         "decisionSource": items[i]["decisionSource"], "decisionReason": items[i]["decisionReason"],
+                         "reviewFact": items[i]["reviewFact"], "articleRefs": items[i]["articleRefs"]})
             merged_ct += 1
         m = items[main]
-        m["duplicates"] = (m.get("duplicates") or 0) + len(refs)
+        m["duplicates"] = (m.get("duplicates") or 0) + sum(1 + len(r["articleRefs"]) for r in refs)
         m["mergedRefs"] = refs
         m["gateActions"] = list(m.get("gateActions") or []) + [
             f"C-R03 同事件合并：{len(refs)} 条同事件记录并入（DOI/文号/题名匹配；主记录=正文最完整·证据最高·最早发布）"]
@@ -2204,26 +2362,52 @@ def _dedup_events(items):
     return out, merged_ct
 
 
-def build():
+def _article_key(item):
+    # A DOI in a news report can cite another work. Only a literature record owns its DOI.
+    url = (item.get("url") or "").strip()
+    if item["src"] == "literature":
+        doi = _norm_doi(item.get("doi") or (url if re.match(r"https?://(?:dx\.)?doi\.org/", url, re.I) else ""))
+        if doi:
+            return "doi", doi
+    if url:
+        try:
+            parts = urlsplit(url)
+            if parts.scheme in ("http", "https") and parts.hostname:
+                return "url", urlunsplit((parts.scheme, parts.netloc.lower(), parts.path or "/", parts.query, ""))
+        except ValueError:
+            pass
+        return "url", url
+    return "row", record_id(item), item.get("meta") or ""
+
+
+def deduplicate_articles(rows):
+    groups = {}
+    for item in rows:
+        groups.setdefault(_article_key(item), []).append(item)
+    result = []
+    for group in groups.values():
+        ranked = sorted(group, key=lambda x: (
+            x["src"] != "literature", -_QUALITY_RANK.get(x.get("content_quality"), 0),
+            -len((x.get("body") or "").strip()), x["date"], record_id(x), x.get("meta") or ""))
+        refs = [{k: row.get(k, "") for k in ("src", "meta", "title", "date", "url", "doi")}
+                for row in ranked[1:]]
+        result.append(dict(ranked[0], duplicates=len(refs), articleRefs=refs))
+    return result
+
+
+def build(allow_legacy=False, input_sources=None):
     rows = base.read_rows()
     raw_n = len(rows)
-    seen, dedup = {}, []
-    for item in rows:
-        key = _norm_title(item["title"]) or item.get("url", "")
-        if key in seen:
-            seen[key]["duplicates"] += 1
-            continue
-        item["duplicates"] = 0
-        seen[key] = item
-        dedup.append(item)
+    dedup = deduplicate_articles(rows)
 
     out = []
     llm_decisions = _load_llm_decisions()
+    domains = domain_menu(base.DOMS, EXTENSION_DOMAINS, base.LIT_LEAVES) if llm_decisions else {}
     for item in dedup:
         dom = classify_domain_semantic(item)
         typ = classify_type_semantic(item)
         # v1.02：大模型语义判定（两份基准 docx）覆盖规则层结果；规则层留作参考痕迹。
-        llm_dec = llm_decisions.get(item.get("url") or "")
+        llm_dec, origin, reason, review_fact = _decision_for_item(llm_decisions, item, domains, allow_legacy)
         if llm_dec:
             _nd = _llm_override_dom(llm_dec, dom)
             _nt = _llm_override_typ(llm_dec, typ)
@@ -2237,9 +2421,7 @@ def build():
         # 明确发布《规划》或部委发文的仍走 T19 主榜（S-P02 高）。
         _interp_retyped = False
         if (typ["tid"] == "T19" and dom.get("primary") and dom["disp"] != "域外"
-                and NATIONAL_POLICY_R.search(item["title"])
-                and POLICY_INTERPRET_R.search(item["title"])
-                and not _policy_release_anchor(item["title"])):
+                and _policy_interpretation(item["title"])):
             _interp_retyped = True
             typ = type_result(
                 "T23", "C-T08/T19-媒体解读改判（B1）",
@@ -2345,7 +2527,12 @@ def build():
             "priorityTier": priority_tier, "section": section, "bandUnderlying": band_underlying,
             "displayCategory": _dc[0], "displaySubcategory": _dc[1], "displayClass": _dc[2],
             "displayStage": stage,
-            "llmJudged": bool(llm_dec),
+            "llmJudged": bool(llm_dec), "decisionSource": origin, "decisionReason": reason,
+            "reviewFact": review_fact, "articleRefs": item["articleRefs"],
+            **({"llmEvidence": {k: llm_dec[k] for k in ("event", "event_state", "domain_evidence",
+                                                       "event_evidence", "contract", "stage_facts",
+                                                       "carrier_fact") if k in llm_dec}}
+               if llm_dec and llm_dec.get("contract") == CONTRACT_VERSION else {}),
             "value": score["value"], "valueDisplay": score["valueDisplay"], "attention": attention,
             "scoreBand": score["band"], "scoreStatus": score["scoreStatus"],
             "scoreRaw": score["raw"], "scoreAfterGate": score["gated"], "dimensions": score["dimensions"],
@@ -2355,7 +2542,7 @@ def build():
             "gateActions": score["gateActions"], "missingEvidence": score["missingEvidence"],
             "scoreAudit": score["audit"],
             "ignored": bool(ignored), "ignoredReason": ignored,
-            "bodyPrep": item.get("body_prep", ""), "contentQuality": item.get("content_quality", ""),
+            "_bodyLength": len(item.get("body") or ""), "bodyPrep": item.get("body_prep", ""), "contentQuality": item.get("content_quality", ""),
             "outsideReason": outside_reason, "outsideReasonDetail": outside_detail, "outsideTopic": outside_topic,
         })
 
@@ -2363,9 +2550,11 @@ def build():
     # v1.07：参考区（T02/T23）整体排主榜之后，看板分表展示。
     out.sort(key=lambda x: (0 if x["section"] != "参考区" else 1, x["date"],
                             TIER_RANK.get(x["priorityTier"], 9), -(x["value"] or 0),
-                            x["attention"], x["title"]))
+                            x["attention"], x["title"], x["src"], x["url"], x["doi"], x["meta"], x["domain"], x["typeId"]))
     # v1.05 事件级去重（C-R01/C-R03 末端模块）：论文 DOI、新闻文号名/题名相似
     out, event_merged = _dedup_events(out)
+    for x in out:
+        del x["_bodyLength"]
     # 2026-09-25 v1.11（用户口径修订）：不设 参考/待定/忽略 类目——
     # 入域记录直接按机制输出 高/中/低（T02 走 S-R01 报告粗分档、T25 经通用技术卡兜底、
     # 范围忽略不再拦截评分）；域外不评分。主输出即全集，无过滤、无第五件套存档。
@@ -2412,6 +2601,8 @@ def build():
         "topics": _summary_counts(outside, "outsideTopic"),
         "sources": _summary_counts(outside, "src"),
     }
+    if input_sources is not None:
+        stats["inputSources"] = input_sources
     write_outputs(out, stats, outside_summary)
     validate(out, stats, outside_summary)
     print(f"[direct-banding] v1.11 不设 参考/待定/忽略 类目：入域 {len(out) - len(outside)} 条直接三档，域外 {len(outside)} 条不评分；v1.12 链位展示：新闻按六链路层级组织（纯展示）")
@@ -2434,7 +2625,7 @@ def write_outputs(items, stats, outside_summary):
               "优先级层", "分区", "展示大类", "展示小类", "展示链位", "归入大类", "LLM语义判定", "评分卡",
               "技术路线", "路线TRL带", "TRL中位数", "权重", "原始分", "Gate后分", "封顶",
               "证据层级", "Gate动作", "缺失证据", "域外原因分组", "域外具体原因", "域外内容主题",
-              "S1-S8审计", "URL/DOI", "重复数"]
+              "S1-S8审计", "URL/DOI", "重复数", "判定来源", "判定说明", "待核事实", "并入记录待复核"]
 
     def row(x):
         return [x["date"], x["src"], x["meta"], x["title"], x["domain"], x["domainDisp"],
@@ -2452,7 +2643,9 @@ def write_outputs(items, stats, outside_summary):
                 "；".join(x["gateActions"]), "；".join(x["missingEvidence"]),
                 x["outsideReason"], x["outsideReasonDetail"], x["outsideTopic"],
                 " | ".join(f"{a[0]} {a[1]}：{a[2]}" for a in x["scoreAudit"]),
-                x["url"] or x["doi"], x["duplicates"]]
+                x["url"] or x["doi"], x["duplicates"], x["decisionSource"], x["decisionReason"], x["reviewFact"],
+                "；".join(r["title"] + "：" + r["decisionReason"] + " " + r["reviewFact"]
+                         for r in x.get("mergedRefs", []) if r["decisionReason"])]
 
     with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
@@ -2472,8 +2665,8 @@ def write_outputs(items, stats, outside_summary):
                         x["typeReason"], x["contentQuality"], x["url"] or x["doi"]])
 
     payload = json.dumps(items, ensure_ascii=False).replace("</", "<\\/")
-    stats_json = json.dumps(stats, ensure_ascii=False)
-    outside_json = json.dumps(outside_summary, ensure_ascii=False)
+    stats_json = json.dumps(stats, ensure_ascii=False).replace("<", "\\u003c")
+    outside_json = json.dumps(outside_summary, ensure_ascii=False).replace("<", "\\u003c")
     page = '''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>三库严格语义分类看板 2026-06-15至23</title><style>
@@ -2549,8 +2742,8 @@ summaryRows("#reason-summary",OUTSIDE.reasons,"reason");summaryRows("#type-summa
 (function(){const STAGES=["链1 性能突破","链2 应用验证","链3 工程示范","链4 产品发布","链5 企业动态","链6 产业链"];const c={};let n=0;DATA.forEach(x=>{if(x.domainDisp!=="域外"&&x.displayCategory==="新闻"){c[x.displayStage]=(c[x.displayStage]||0)+1;n++}});$("#stage-total").textContent=n;const max=Math.max(...STAGES.map(s=>c[s]||0),1);$("#stage-summary").innerHTML=STAGES.map(s=>`<button class="sumrow" data-stage="${esc(s)}"><span class="sumname" title="${esc(s)}（v1.12 链位展示）">${esc(s)}</span><span class="sumval">${c[s]||0}</span><span class="bar"><i style="width:${(c[s]||0)/max*100}%"></i></span></button>`).join("");$("#stage-summary").querySelectorAll("button").forEach(b=>b.onclick=()=>{el.stage.value=b.dataset.stage;render()})})();
 function dispBadge(v){const c=v==="主域"?"b-ok":v==="主域(草案)"||v==="主域(语义域)"?"b-draft":v==="域外"?"b-out":"b-sub";return `<span class="badge ${c}">${esc(v)}</span>`}
 function attBadge(v){const c=v==="高"?"b-high":v==="中"?"b-mid":v==="域外"||v==="低"?"b-low":"b-sub";return `<span class="badge ${c}">${esc(v)}</span>`}
-function render(){const q=el.q.value.trim().toLowerCase();const list=DATA.map((x,i)=>({...x,i})).filter(x=>(!el.src.value||x.src===el.src.value)&&(!el.date.value||x.date===el.date.value)&&(!el.dom.value||x.domain===el.dom.value)&&(!el.type.value||x.type===el.type.value)&&(!el.stage.value||x.displayStage===el.stage.value)&&(!el.disp.value||x.domainDisp===el.disp.value)&&(!el.att.value||x.attention===el.att.value)&&(!el.reason.value||x.outsideReason===el.reason.value)&&(!el.topic.value||x.outsideTopic===el.topic.value)&&(!q||(x.title+" "+x.domain+" "+x.type+" "+x.domainReason+" "+x.typeReason+" "+x.outsideReason).toLowerCase().includes(q)));list.sort((a,b)=>{const va=a[sortK]??-1,vb=b[sortK]??-1,c=typeof va==="number"?va-vb:String(va).localeCompare(String(vb),"zh");return sortAsc?c:-c});el.count.textContent=`显示 ${list.length} / ${DATA.length} 条${el.disp.value==="域外"?" · 域外原因与类型可继续组合筛选":""}`;el.tb.innerHTML=list.map(x=>`<tr data-i="${x.i}" class="${x.i===selIdx?"sel":""}"><td class="num">${x.date.slice(5)}</td><td>${esc(x.src)}<div class="small">${esc(x.meta).slice(0,18)}</div></td><td class="tl">${x.url?`<a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">${esc(x.title)}</a>`:esc(x.title)}${x.duplicates?` <span class="badge b-out">重复×${x.duplicates}</span>`:""}</td><td>${dispBadge(x.domainDisp)}</td><td>${attBadge(x.attention)}${x.priorityTier?` <span class="badge ${x.priorityTier==="P0"?"b-ok":"b-sub"}" title="v1.02 优先级分层">${esc(x.priorityTier)}</span>`:""}${x.llmJudged?` <span class="badge b-draft" title="大模型语义判定（两份基准 docx）">LLM</span>`:""}</td><td class="num">${esc(x.valueDisplay)}</td><td>${esc(x.domain||"—")}<div class="small">${esc(x.domainConfidence)}</div></td><td>${esc(x.type)}<div class="small">${esc(x.typeConfidence)}</div></td><td>${esc(x.displaySubcategory||"—")}<div class="small">${esc(x.displayCategory||"")} · ${esc(x.displayStage||"—")} · 归入${esc(x.displayClass||"—")}</div></td><td>${x.outsideReason?`<span class="badge b-out">${esc(x.outsideReason.split(" ")[0])}</span> ${esc(x.outsideReason.replace(/^O\\d+\\s*/,""))}<div class="small">${esc(x.outsideTopic)}</div>`:"—"}</td></tr>`).join("");el.tb.querySelectorAll("tr").forEach(tr=>tr.onclick=()=>show(Number(tr.dataset.i)))}
-function show(i){selIdx=i;const x=DATA[i];el.detail.style.display="block";el.detail.innerHTML=`<h3>${esc(x.title)}</h3><div class="kv"><dt>来源</dt><dd>${esc(x.src)} · ${esc(x.meta)} · ${esc(x.date)} · 正文质量 ${esc(x.contentQuality)}</dd><dt>链接</dt><dd>${x.url?`<a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">${esc(x.url)}</a>`:"—"}</dd><dt>领域处置</dt><dd>${dispBadge(x.domainDisp)} ${esc(x.domain||"未归域")} · ${esc(x.domainConfidence)}</dd><dt>领域规则</dt><dd>${esc(x.domainRule)}</dd><dt>领域理由</dt><dd>${esc(x.domainReason)}</dd><dt>领域证据</dt><dd>${esc(x.domainTerms.join("、")||"—")}<br>${esc(x.domainSnippet||"")}</dd>${x.outsideReason?`<dt>域外原因</dt><dd><b>${esc(x.outsideReason)}</b><br>${esc(x.outsideReasonDetail)}<br>内容主题：${esc(x.outsideTopic)}</dd>`:""}<dt>新闻类型</dt><dd>${esc(x.type)} · ${esc(x.typeConfidence)}</dd><dt>展示分类</dt><dd>${esc(x.displayCategory||"—")} · ${esc(x.displaySubcategory||"—")} · 链位 ${esc(x.displayStage||"—")} · 归入${esc(x.displayClass||"—")}<div class="small">v1.09 展示链路＋v1.12 链位展示（02机制表《大类与产业链导航》链位1–6），仅展示不影响评分</div></dd><dt>类型规则</dt><dd>${esc(x.typeRule)}</dd><dt>类型理由</dt><dd>${esc(x.typeReason)}</dd><dt>类型证据</dt><dd>${esc(x.typeEvidence||"—")}</dd><dt>新闻价值</dt><dd>${esc(x.valueDisplay)} · ${esc(x.scoreBand)} · ${esc(x.scoreStatus)}${x.cardName?" · "+esc(x.cardName):""}</dd><dt>评分路线</dt><dd>${esc(x.route||"—")} · ${esc(x.routeTrlBand||"—")} · w=${x.weight??"—"}</dd><dt>Gate/缺口</dt><dd>${esc(x.gateActions.join("；")||"—")}<br>${esc(x.missingEvidence.join("；")||"")}</dd></div>${x.dimensions?.length?`<h4>评分卡维度</h4><ul class="dims">${x.dimensions.map(d=>`<li>${esc(d[0])}：${d[1]}/${d[2]} — ${esc(d[3])}</li>`).join("")}</ul>`:""}${x.scoreAudit?.length?`<h4>S1–S8审计链</h4><ol class="dims">${x.scoreAudit.map(a=>`<li><b>${esc(a[0])} ${esc(a[1])}</b>：${esc(a[2])}</li>`).join("")}</ol>`:""}`;render();el.detail.scrollIntoView({behavior:"smooth",block:"nearest"})}
+function render(){const q=el.q.value.trim().toLowerCase();const list=DATA.map((x,i)=>({...x,i})).filter(x=>(!el.src.value||x.src===el.src.value)&&(!el.date.value||x.date===el.date.value)&&(!el.dom.value||x.domain===el.dom.value)&&(!el.type.value||x.type===el.type.value)&&(!el.stage.value||x.displayStage===el.stage.value)&&(!el.disp.value||x.domainDisp===el.disp.value)&&(!el.att.value||x.attention===el.att.value)&&(!el.reason.value||x.outsideReason===el.reason.value)&&(!el.topic.value||x.outsideTopic===el.topic.value)&&(!q||(x.title+" "+x.domain+" "+x.type+" "+x.domainReason+" "+x.typeReason+" "+x.outsideReason).toLowerCase().includes(q)));list.sort((a,b)=>{const va=a[sortK]??-1,vb=b[sortK]??-1,c=typeof va==="number"?va-vb:String(va).localeCompare(String(vb),"zh");return sortAsc?c:-c});el.count.textContent=`显示 ${list.length} / ${DATA.length} 条${el.disp.value==="域外"?" · 域外原因与类型可继续组合筛选":""}`;el.tb.innerHTML=list.map(x=>`<tr data-i="${x.i}" class="${x.i===selIdx?"sel":""}"><td class="num">${x.date.slice(5)}</td><td>${esc(x.src)}<div class="small">${esc(x.meta).slice(0,18)}</div></td><td class="tl">${x.url?`<a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">${esc(x.title)}</a>`:esc(x.title)}${x.duplicates?` <span class="badge b-out">重复×${x.duplicates}</span>`:""}</td><td>${dispBadge(x.domainDisp)}</td><td>${attBadge(x.attention)}${x.priorityTier?` <span class="badge ${x.priorityTier==="P0"?"b-ok":"b-sub"}" title="v1.02 优先级分层">${esc(x.priorityTier)}</span>`:""}${x.decisionReason?` <span class="badge" title="${esc(x.decisionReason)}">${esc(x.decisionSource)}</span>`:""}${x.llmJudged?` <span class="badge b-draft" title="大模型语义判定（两份基准 docx）">LLM</span>`:""}</td><td class="num">${esc(x.valueDisplay)}</td><td>${esc(x.domain||"—")}<div class="small">${esc(x.domainConfidence)}</div></td><td>${esc(x.type)}<div class="small">${esc(x.typeConfidence)}</div></td><td>${esc(x.displaySubcategory||"—")}<div class="small">${esc(x.displayCategory||"")} · ${esc(x.displayStage||"—")} · 归入${esc(x.displayClass||"—")}</div></td><td>${x.outsideReason?`<span class="badge b-out">${esc(x.outsideReason.split(" ")[0])}</span> ${esc(x.outsideReason.replace(/^O\\d+\\s*/,""))}<div class="small">${esc(x.outsideTopic)}</div>`:"—"}</td></tr>`).join("");el.tb.querySelectorAll("tr").forEach(tr=>tr.onclick=()=>show(Number(tr.dataset.i)))}
+function show(i){selIdx=i;const x=DATA[i];el.detail.style.display="block";el.detail.innerHTML=`<h3>${esc(x.title)}</h3><div class="kv"><dt>来源</dt><dd>${esc(x.src)} · ${esc(x.meta)} · ${esc(x.date)} · 正文质量 ${esc(x.contentQuality)}</dd><dt>链接</dt><dd>${x.url?`<a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">${esc(x.url)}</a>`:"—"}</dd><dt>判定来源</dt><dd>${esc(x.decisionSource)} ${esc(x.decisionReason||"")}</dd><dt>待核事实</dt><dd>${esc(x.reviewFact||"—")}</dd><dt>并入记录待复核</dt><dd>${esc((x.mergedRefs||[]).filter(r=>r.decisionReason).map(r=>r.title+"："+r.decisionReason+" "+r.reviewFact).join("；")||"—")}</dd><dt>领域处置</dt><dd>${dispBadge(x.domainDisp)} ${esc(x.domain||"未归域")} · ${esc(x.domainConfidence)}</dd><dt>领域规则</dt><dd>${esc(x.domainRule)}</dd><dt>领域理由</dt><dd>${esc(x.domainReason)}</dd><dt>领域证据</dt><dd>${esc(x.domainTerms.join("、")||"—")}<br>${esc(x.domainSnippet||"")}</dd>${x.outsideReason?`<dt>域外原因</dt><dd><b>${esc(x.outsideReason)}</b><br>${esc(x.outsideReasonDetail)}<br>内容主题：${esc(x.outsideTopic)}</dd>`:""}<dt>新闻类型</dt><dd>${esc(x.type)} · ${esc(x.typeConfidence)}</dd><dt>展示分类</dt><dd>${esc(x.displayCategory||"—")} · ${esc(x.displaySubcategory||"—")} · 链位 ${esc(x.displayStage||"—")} · 归入${esc(x.displayClass||"—")}<div class="small">v1.09 展示链路＋v1.12 链位展示（02机制表《大类与产业链导航》链位1–6），仅展示不影响评分</div></dd><dt>类型规则</dt><dd>${esc(x.typeRule)}</dd><dt>类型理由</dt><dd>${esc(x.typeReason)}</dd><dt>类型证据</dt><dd>${esc(x.typeEvidence||"—")}</dd><dt>新闻价值</dt><dd>${esc(x.valueDisplay)} · ${esc(x.scoreBand)} · ${esc(x.scoreStatus)}${x.cardName?" · "+esc(x.cardName):""}</dd><dt>评分路线</dt><dd>${esc(x.route||"—")} · ${esc(x.routeTrlBand||"—")} · w=${x.weight??"—"}</dd><dt>Gate/缺口</dt><dd>${esc(x.gateActions.join("；")||"—")}<br>${esc(x.missingEvidence.join("；")||"")}</dd></div>${x.dimensions?.length?`<h4>评分卡维度</h4><ul class="dims">${x.dimensions.map(d=>`<li>${esc(d[0])}：${d[1]}/${d[2]} — ${esc(d[3])}</li>`).join("")}</ul>`:""}${x.scoreAudit?.length?`<h4>S1–S8审计链</h4><ol class="dims">${x.scoreAudit.map(a=>`<li><b>${esc(a[0])} ${esc(a[1])}</b>：${esc(a[2])}</li>`).join("")}</ol>`:""}`;render();el.detail.scrollIntoView({behavior:"smooth",block:"nearest"})}
 document.querySelectorAll("th[data-k]").forEach(th=>th.onclick=()=>{const k=th.dataset.k;sortAsc=sortK===k?!sortAsc:true;sortK=k;render()});[el.src,el.date,el.dom,el.type,el.stage,el.disp,el.att,el.reason,el.topic].forEach(s=>s.onchange=render);el.q.oninput=render;render();
 </script></body></html>'''
     page = page.replace("__DATA_JSON__", payload).replace("__STATS_JSON__", stats_json).replace("__OUTSIDE_JSON__", outside_json)

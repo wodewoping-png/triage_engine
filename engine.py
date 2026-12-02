@@ -16,11 +16,12 @@ import json
 import os
 import sys
 
+from .pipeline.semantic_contract import ENGINE_VERSION
+
 PKG_ROOT = os.path.dirname(os.path.abspath(__file__))
 PIPELINE_DIR = os.path.join(PKG_ROOT, "pipeline")
 RULES_DIR = os.path.join(PKG_ROOT, "rules")
 
-ENGINE_VERSION = "1.17"
 METHOD_TAG = ("semantic-llm-calibrated-v5+three-band-scoring-v1.04+priority-tiers"
               "+s10-band-policy-v104+llm-merge+event-dedup-v105+paper-band-v106b+ref-zone-v107"
               "+future-roundup-retype-v108+display-chain-v109+doi-carrier-premise-v110"
@@ -82,7 +83,8 @@ def _check_rows(rows):
         if r.get("src") not in ("news-spider", "wechat", "literature"):
             raise ValueError(f"rows[{i}].src 必须是 news-spider/wechat/literature 之一，"
                              f"当前 {r.get('src')!r}")
-        r.setdefault("body", "")
+        for optional in ("body", "meta", "url"):
+            r.setdefault(optional, "")
 
 
 def _make_validator(out_dir):
@@ -117,7 +119,7 @@ def _make_validator(out_dir):
     return validate
 
 
-def run(rows, out_dir, llm_decisions=None):
+def run(rows, out_dir, llm_decisions=None, *, allow_legacy_decisions=False, input_sources=None):
     """执行规则层全流程（分类 → 评分 S1–S8 → S9 分层 → S10 档位政策 → 事件级去重
     → v1.11 直评口径 → v1.12 链位展示 → 四件套输出）。
 
@@ -142,17 +144,19 @@ def run(rows, out_dir, llm_decisions=None):
     base.read_rows = lambda: list(rows)
     s.HERE = out_dir
     if llm_decisions is None:
-        s.LLM_DECISIONS_PATH = os.path.join(out_dir, "__llm_decisions_absent__.json")
+        s.LLM_DECISIONS_PATH = None
     elif isinstance(llm_decisions, dict):
         path = os.path.join(out_dir, "llm_semantic_decisions.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(llm_decisions, f, ensure_ascii=False)
         s.LLM_DECISIONS_PATH = path
     else:
+        if not os.path.isfile(llm_decisions):
+            raise FileNotFoundError(llm_decisions)
         s.LLM_DECISIONS_PATH = str(llm_decisions)
     s.validate = _make_validator(out_dir)
 
-    s.build()
+    s.build(allow_legacy=allow_legacy_decisions, input_sources=input_sources)
 
     with open(os.path.join(out_dir, "semantic_results.json"), encoding="utf-8") as f:
         result = json.load(f)
