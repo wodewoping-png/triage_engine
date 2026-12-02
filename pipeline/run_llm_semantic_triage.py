@@ -15,11 +15,11 @@ medium/low 只用于营救未决条目，不覆盖规则层已明确判定。--f
 from __future__ import annotations
 
 import argparse
+import hashlib
 from collections import Counter
 import io
 import json
 import os
-import re
 import sys
 import time
 import tempfile
@@ -34,7 +34,7 @@ if (getattr(sys.stdout, "encoding", "") or "").lower().replace("-", "") != "utf8
 import build_github_triage as base  # noqa: E402
 from cls_data import TYPES  # noqa: E402
 from build_strict_semantic_triage import (  # noqa: E402
-    EXTENSION_DOMAINS, classify_domain_semantic, classify_type_semantic, validate_decision)
+    deduplicate_articles, EXTENSION_DOMAINS, classify_domain_semantic, classify_type_semantic, validate_decision)
 
 from lit_rules_data import ROUTING_DIGEST
 from semantic_contract import (
@@ -42,12 +42,25 @@ from semantic_contract import (
 )
 
 # 本轮用户反馈的 10 条问题（URL 片段 / 标题关键词），无论规则层是否已修复都送 LLM 复核。
-PROBLEM_KEYS = [
-    "S0306261926008524", "S0306261926008020", "S030626192600855X", "S030626192600797X",
-    "S0301421526003691", "zJQkeClNGJrgfoOs4NkuAg", "fQE2mt9p9k_fG0c7pUONvQ",
-    "bFtpO3gkProT8r15TPtG1g", "bb3vV9qEuK3KeXL6kucIZg", "zTLCn5UammHH7A_MgweZVA",
-    "3qtvmTfv2tz4lCZvSbaT7Q", "a6ZcquzesGB87REqOH-FjA",
-]
+# Match historical URL fragments without shipping the raw identifiers.
+PROBLEM_URL_HASHES = {
+    17: {
+        "11d688e11412443562fcde8dfd7716f7893895fe797fa9b3be48ad200720d55f",
+        "f9c266c163210345f3d610f825986f9d035376daca2ae4e3d095567ebe706a6c",
+        "25d282ce85d63049e8e888b2e4ee7adf41e7631137cb42ff4f73e6a460567a33",
+        "75c9a2492a21e4a29e6e313bf582cdcea16e42cd15b3559bd08aef03c384ec56",
+        "07bb3c709759528f0aaa7b501d0ea5203a5b656ce5d6822bce91d83bf4049de7",
+    },
+    22: {
+        "a2299788d5f52e91800a1c3d247f5d75c3e2baab6282d2d37c38121303c5c485",
+        "771b8958e49cf123dda888c70fcb1fd4392fb02b9cef5cae7e15df41209daaa0",
+        "83fe7e9287e19bc7c762ddc4a35f1f9945f4c554fef061dbb7c9c968db6799a1",
+        "5d17984473e99a31b143034cbb7de47dae0da6d264d93f4f2116417456387d25",
+        "c90494645dcbe46f5f24cca783d88d7a8cabf6ec8360fb632a7da39a9e576d60",
+        "53819e9705b62d052aef774e7bd87193a3d3f5d141c22fff33da5b4404926f67",
+        "62a1d18459584bddb37a3e765e199e78210cd7641425d0178193ce85c394b612",
+    },
+}
 PROBLEM_TITLE_KEYS = ["Statkraft"]
 
 AUDIT_PATH = os.path.join(HERE, "llm_semantic_audit.jsonl")
@@ -123,14 +136,16 @@ def load_env():
 
 def dedup_rows():
     rows = base.read_rows()
-    seen, dedup = {}, []
-    for item in rows:
-        key = re.sub(r"[\W_]+", "", (item["title"] or "").lower(), flags=re.U) or item.get("url", "")
-        if key in seen:
-            continue
-        seen[key] = item
-        dedup.append(item)
-    return rows, dedup
+    return rows, deduplicate_articles(rows)
+
+
+def historical_problem_url(url):
+    for length, hashes in PROBLEM_URL_HASHES.items():
+        for start in range(len(url) - length + 1):
+            fragment = url[start:start + length].encode()
+            if hashlib.sha256(fragment).hexdigest() in hashes:
+                return True
+    return False
 
 
 def select_scope(dedup, want_all, limit):
@@ -138,7 +153,7 @@ def select_scope(dedup, want_all, limit):
     for idx, item in enumerate(dedup):
         url = item.get("url") or item.get("doi") or ""
         title = item.get("title") or ""
-        is_problem = any(k in url for k in PROBLEM_KEYS) or any(k in title for k in PROBLEM_TITLE_KEYS)
+        is_problem = historical_problem_url(url) or any(k in title for k in PROBLEM_TITLE_KEYS)
         dom = classify_domain_semantic(item)
         typ = classify_type_semantic(item)
         # 2026-09-21 v2 落地修复：AI00 停根（semantic_branch_ai，规则层自认"证据不足以细分"）
@@ -248,6 +263,7 @@ def judge(scope, env, system, domains, types, args, timeout, signature):
     done = resume_decisions(scope, signature, domains, types)
     by_i = {s["i"]: s for s in scope}
     failures = {}
+    rejected_events = {}
     with open(AUDIT_PATH, "a", encoding="utf-8") as audit:
         def call(indices, previous_errors=None):
             expanded = previous_errors is not None
@@ -257,6 +273,11 @@ def judge(scope, env, system, domains, types, args, timeout, signature):
                     req["validation_error"] = previous_errors[req["i"]]
             replies, issue = request_batch(env, system, requests, timeout)
             valid, errors, unexpected = assess_batch(replies, requests, domains, types, issue)
+            for reply in replies:
+                if isinstance(reply, dict) and type(reply.get("i")) is int and reply["i"] in errors:
+                    event = reply.get("domain_path") if errors[reply["i"]].startswith("领域") else reply.get("event")
+                    if isinstance(event, str) and event.strip():
+                        rejected_events[reply["i"]] = event.strip()[:160]
             for req in requests:
                 i = req["i"]
                 entry = {"signature": signature, "record_id": by_i[i]["record_id"], "i": i,
@@ -279,8 +300,9 @@ def judge(scope, env, system, domains, types, args, timeout, signature):
                 if error.startswith("请求失败："):
                     failures[i] = error  # transport retries were already exhausted
                 else:
-                    failures.update(call([i], errors))
-    return done, failures
+                    for j, retry_error in call([i], errors).items():
+                        failures[j] = error if retry_error == error else error + "；补判：" + retry_error
+    return done, failures, rejected_events
 
 
 def atomic_dump(path, data):
@@ -333,18 +355,19 @@ def main(env_override=None):
                         env.get("LLM_TEMPERATURE") or "0", env.get("LLM_MAX_TOKENS") or "4096"])
     for s in scope:
         s["record_id"] = record_id(s["item"])
-    done, failures = judge(scope, env, system, domains, types, args, timeout, signature)
+    done, failures, rejected_events = judge(scope, env, system, domains, types, args, timeout, signature)
     keys = Counter(s["url"] for s in scope)
-    decisions, skipped, fallback = {}, 0, {}
+    decisions, skipped, fallback = {}, {}, {}
     for s in scope:
         i = s["i"]
         key = s["url"] if s["url"] and keys[s["url"]] == 1 else s["record_id"]
         if i in failures:
-            fallback[key] = {"record_id": s["record_id"], "reason": failures[i]}
+            fallback[key] = {"record_id": s["record_id"], "reason": failures[i],
+                             "review_fact": rejected_events.get(i, "")}
             continue
         dec = done[i]
         if not (args.force_all or dec["confidence"] == "high" or s["undecided"]):
-            skipped += 1
+            skipped[key] = {"record_id": s["record_id"], "reason": "模型置信度为 " + dec["confidence"]}
             continue
         decisions[key] = {k: dec[k] for k in ("domain_path", "domain_no", "type_id", "terms",
                            "alternatives", "reason", "confidence", "event", "event_state",
@@ -357,11 +380,11 @@ def main(env_override=None):
     result = {"version": CONTRACT_VERSION, "engine_version": ENGINE_VERSION, "signature": signature,
               "model": model, "policy": "验证通过后，high 或规则层未决时采纳；--force-all 仅放宽置信度",
               "requested": len(scope), "judged": len(done), "accepted": len(decisions),
-              "skipped_low_conf": skipped, "fallback_count": len(fallback),
+              "skipped_low_conf": len(skipped), "skipped": skipped, "fallback_count": len(fallback),
               "fallback": fallback, "decisions": decisions}
     atomic_dump(DECISIONS_PATH, result)
     print(f"done: scope={len(scope)} judged={len(done)} accepted={len(decisions)} "
-          f"skipped_low_conf={skipped} fallback={len(fallback)} → {DECISIONS_PATH}")
+          f"skipped_low_conf={len(skipped)} fallback={len(fallback)} → {DECISIONS_PATH}")
     return result
 
 

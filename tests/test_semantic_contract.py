@@ -101,7 +101,10 @@ def test_invalid_reply_falls_back_even_with_force_all():
         assert calls == [[0, 1], [0], [1]]
         assert result["requested"] == result["fallback_count"] == 2
         assert result["judged"] == result["accepted"] == 0
-        assert run(records, out, llm_decisions=result) == run(records, out)
+        merged = run(records, out, llm_decisions=result)["items"]
+        pure = run(records, out)["items"]
+        assert [(x["typeId"], x["scoreBand"]) for x in merged] == [(x["typeId"], x["scoreBand"]) for x in pure]
+        assert all(x["decisionSource"] == "复核回退" and x["decisionReason"] for x in merged)
         audit = [json.loads(line) for line in Path(out, "llm_semantic_audit.jsonl").read_text().splitlines()]
         assert [r["error"] for r in audit[:2]] == ["同一编号返回多次", "缺少本条结果"]
         assert audit[0]["unexpected_in_batch"] == 1
@@ -189,7 +192,10 @@ def test_fact_conflict_retries_falls_back_and_is_checked_on_replay():
         result = run_llm(records, out, env=ENV, sleep=0, force_all=True)
         assert "S-A05" in requests[1]["validation_error"]
         assert len(requests) == 2 and result["fallback_count"] == 1
-        assert run(records, out, llm_decisions=result) == run(records, out)
+        merged = run(records, out, llm_decisions=result)["items"]
+        pure = run(records, out)["items"]
+        assert [(x["typeId"], x["scoreBand"]) for x in merged] == [(x["typeId"], x["scoreBand"]) for x in pure]
+        assert all(x["decisionSource"] == "复核回退" and x["decisionReason"] for x in merged)
     with TemporaryDirectory() as out, patch.object(
             _runner, "call_llm", side_effect=lambda e, s, m, t: json.dumps([decision(json.loads(m)[0])])):
         result = run_llm(records, out, env=ENV, sleep=0)
